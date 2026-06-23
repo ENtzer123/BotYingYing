@@ -1,0 +1,420 @@
+// ==========================================
+// 1. ประตูรับข้อมูลจาก GitHub (Web API Router)
+// ==========================================
+
+// อนุญาตให้ใช้ GET request (มักใช้สำหรับดึงข้อมูลตอนโหลดหน้าเว็บแรก)
+function doGet(e) {
+  // ตรวจสอบว่า GitHub ส่ง parameter action=getInitialData มาหรือไม่
+  if (e.parameter.action === 'getInitialData') {
+    const data = getInitialData();
+    return ContentService.createTextOutput(JSON.stringify(data))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  
+  // ถ้าเปิด URL ตรงๆ จะขึ้นข้อความนี้ (ใช้เช็คว่า API ทำงานไหม)
+  return ContentService.createTextOutput("BotYingYing API is running 🐰✨");
+}
+
+// อนุญาตให้ใช้ POST request (สำหรับรับข้อมูล แก้ไข หรือลบ ที่ต้องส่งข้อมูลเยอะๆ)
+function doPost(e) {
+  try {
+    // แกะกล่องข้อมูลที่ GitHub ส่งมาให้
+    const request = JSON.parse(e.postData.contents);
+    const action = request.action;
+    let result = {};
+
+    // แยกแยะว่า GitHub สั่งให้ทำฟังก์ชันไหน
+    switch (action) {
+      case 'saveOrUpdateTask':
+        result = saveOrUpdateTask(request.task);
+        break;
+      case 'updateTaskStatus':
+        result = updateTaskStatus(request.taskId, request.newStatus);
+        break;
+      case 'deleteTask':
+        result = deleteTask(request.taskId);
+        break;
+      case 'saveProfileImage':
+        result = saveProfileImage(request.imageUrl);
+        break;
+      case 'saveBannerImage':
+        result = saveBannerImage(request.imageUrl);
+        break;
+      case 'saveBannerVisibility':
+        result = saveBannerVisibility(request.isVisible);
+        break;
+      case 'saveLockedNextDate':
+        result = saveLockedNextDate(request.dateStr);
+        break;
+      case 'verifyAdminPassword':
+        // ฟังก์ชันนี้คืนค่าเป็น boolean เลยต้องจับใส่ object เพื่อส่งกลับ
+        const isValid = verifyAdminPassword(request.inputPassword);
+        result = { status: 'success', isValid: isValid };
+        break;
+      case 'archiveOldTasks':
+        result = archiveOldTasks();
+        break;
+      default:
+        result = { status: 'error', message: 'Action not found' };
+    }
+
+    // แพ็คข้อมูลส่งกลับไปให้ GitHub
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+
+  } catch (error) {
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: error.toString() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+// ==========================================
+// 2. ดึงข้อมูลทั้งหมดเมื่อโหลดหน้าเว็บครั้งแรก (✨ เพิ่มตัวกรอง undefined)
+// ==========================================
+function getInitialData() {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetTasks = ss.getSheetByName('Tasks');
+    const sheetSettings = ss.getSheetByName('Settings');
+    
+    // --- 1. ดึงข้อมูลคิวงานทั้งหมด ---
+    const taskData = sheetTasks.getDataRange().getValues();
+    const tasks = [];
+    if (taskData.length > 1) {
+      for (let i = 1; i < taskData.length; i++) {
+        // ✨ ป้องกัน undefined: ถ้าช่องไหนว่าง ให้ปัดเป็นข้อความว่าง '' แทนที่จะส่ง undefined ไปให้เว็บพัง
+        tasks.push({
+          id: taskData[i][0] !== undefined ? taskData[i][0] : '',
+          title: taskData[i][1] !== undefined ? taskData[i][1] : '',
+          client: taskData[i][2] !== undefined ? taskData[i][2] : '',
+          type: taskData[i][3] !== undefined ? taskData[i][3] : '',
+          channel: taskData[i][4] !== undefined ? taskData[i][4] : '',
+          priority: taskData[i][5] !== undefined ? taskData[i][5] : '',
+          details: taskData[i][6] !== undefined ? taskData[i][6] : '',
+          deadline: taskData[i][7] ? Utilities.formatDate(new Date(taskData[i][7]), Session.getScriptTimeZone(), "yyyy-MM-dd") : '',
+          status: taskData[i][8] !== undefined ? taskData[i][8] : '',
+          date: taskData[i][9] ? Utilities.formatDate(new Date(taskData[i][9]), Session.getScriptTimeZone(), "yyyy-MM-dd") : ''
+        });
+      }
+    }
+    
+    // --- 2. ดึงข้อมูลการตั้งค่าและ Dropdown ---
+    const settingsData = sheetSettings.getDataRange().getValues();
+    const taskTypes = [];
+    const channels = [];
+    let profileImage = null;
+    let bannerImage = null;
+    let bannerVisible = true;
+    let adminPassword = '1234';
+    let lockedNextDate = ''; // เพิ่มตัวแปรเก็บวันที่ล็อค
+
+    if (settingsData.length > 1) {
+      for (let i = 1; i < settingsData.length; i++) {
+        if (settingsData[i][0]) taskTypes.push(settingsData[i][0]);
+        if (settingsData[i][1]) channels.push(settingsData[i][1]);
+        
+        // ✨ ป้องกัน undefined ใน Settings
+        if (settingsData[i][2] === 'ProfileImage') profileImage = settingsData[i][3] || '';
+        if (settingsData[i][2] === 'BannerImage') bannerImage = settingsData[i][3] || '';
+        if (settingsData[i][2] === 'BannerVisible') bannerVisible = (settingsData[i][3] !== false && settingsData[i][3] !== 'false');
+        if (settingsData[i][2] === 'AdminPassword') adminPassword = settingsData[i][3] || '1234';
+        
+        // --- 📝 ดึงวันที่ล็อคไว้จาก Settings ---
+        if (settingsData[i][2] === 'LockedNextDate') {
+          lockedNextDate = settingsData[i][3] ? Utilities.formatDate(new Date(settingsData[i][3]), Session.getScriptTimeZone(), "yyyy-MM-dd") : '';
+        }
+      }
+    }
+
+    // ✨ สร้าง Object ข้อมูล แล้วแปลงเป็น JSON เพื่อล้างค่าขยะ (undefined) ออกให้เกลี้ยงก่อนส่งไปหน้าบ้าน
+    const rawResponse = { 
+      status: 'success', 
+      data: { 
+        tasks: tasks, 
+        taskTypes: taskTypes, 
+        channels: channels, 
+        profileImage: profileImage, 
+        bannerImage: bannerImage, 
+        bannerVisible: bannerVisible, 
+        adminPassword: adminPassword,
+        lockedNextDate: lockedNextDate 
+      } 
+    };
+    return JSON.parse(JSON.stringify(rawResponse));
+
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 3. บันทึกงานใหม่ หรือ แก้ไขงานเดิม (✨ เพิ่มตัวกรอง undefined)
+// ==========================================
+function saveOrUpdateTask(task) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetTasks = ss.getSheetByName('Tasks');
+    const sheetSettings = ss.getSheetByName('Settings');
+    const data = sheetTasks.getDataRange().getValues();
+    
+    let isEditing = false;
+    let rowIndex = -1;
+    
+    if (task.id) {
+      for (let i = 1; i < data.length; i++) {
+        if (data[i][0].toString() === task.id.toString()) {
+          isEditing = true;
+          rowIndex = i + 1;
+          break;
+        }
+      }
+    } else {
+      task.id = new Date().getTime();
+      // ✨ รองรับสถานะคิวงานแบบใหม่ (brief/todo/doing/review/done)
+      // ใช้ค่าที่หน้าเว็บส่งมา ถ้าไม่มีให้เริ่มที่ 'brief' (รอบรีฟ = 0%)
+      task.status = task.status || 'brief';
+      task.date = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd");
+    }
+
+    // ✨ ป้องกัน undefined ตอนบันทึกลงชีต
+    const rowData = [
+      task.id || '', 
+      task.title || '', 
+      task.client || '', 
+      task.type || 'General', 
+      task.channel || '', 
+      task.priority || '', 
+      task.details || '', 
+      task.deadline || '',
+      task.status || 'brief',
+      task.date || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd")
+    ];
+
+    if (isEditing) {
+      sheetTasks.getRange(rowIndex, 1, 1, rowData.length).setValues([rowData]);
+    } else {
+      sheetTasks.appendRow(rowData);
+    }
+    
+    checkAndAddNewDropdown(sheetSettings, task.type, 1);
+    checkAndAddNewDropdown(sheetSettings, task.channel, 2);
+
+    // ✨ สวมเกราะป้องกันก่อนส่งกลับไปหาหน้าเว็บ
+    return JSON.parse(JSON.stringify({ status: 'success', task: task }));
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 4. อัปเดตสถานะงาน
+// 📊 สถานะที่รองรับ: 'brief' (รอบรีฟ 0%) | 'todo' (รอคิว 25%) |
+//    'doing' (กำลังทำ 50%) | 'review' (พักรอตรวจ 75%) | 'done' (ส่งงานแล้ว 100%)
+//    หน้าเว็บเรียกฟังก์ชันนี้ตอนลากกระต่ายบนหลอดเปอร์เซ็นต์เพื่อเปลี่ยนสถานะ
+// ==========================================
+function updateTaskStatus(taskId, newStatus) {
+  try {
+    const sheetTasks = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Tasks');
+    const data = sheetTasks.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === taskId.toString()) {
+        sheetTasks.getRange(i + 1, 9).setValue(newStatus);
+        return { status: 'success' };
+      }
+    }
+    return { status: 'error', message: 'Task not found' };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 5. ลบงาน (Delete Task) 
+// ==========================================
+function deleteTask(taskId) {
+  try {
+    const sheetTasks = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Tasks');
+    const data = sheetTasks.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][0].toString() === taskId.toString()) {
+        sheetTasks.deleteRow(i + 1); 
+        return { status: 'success' };
+      }
+    }
+    return { status: 'error', message: 'Task not found' };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 6. บันทึกลิงก์รูปโปรไฟล์ใหม่
+// ==========================================
+function saveProfileImage(imageUrl) {
+  try {
+    const sheetSettings = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings');
+    const data = sheetSettings.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][2] === 'ProfileImage') {
+        sheetSettings.getRange(i + 1, 4).setValue(imageUrl);
+        return { status: 'success', imageUrl: imageUrl };
+      }
+    }
+    sheetSettings.getRange(sheetSettings.getLastRow() + 1, 3, 1, 2).setValues([['ProfileImage', imageUrl]]);
+    return { status: 'success', imageUrl: imageUrl };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 7. บันทึกลิงก์แบนเนอร์ใหม่
+// ==========================================
+function saveBannerImage(imageUrl) {
+  try {
+    const sheetSettings = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings');
+    const data = sheetSettings.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][2] === 'BannerImage') {
+        sheetSettings.getRange(i + 1, 4).setValue(imageUrl);
+        return { status: 'success', imageUrl: imageUrl };
+      }
+    }
+    sheetSettings.getRange(sheetSettings.getLastRow() + 1, 3, 1, 2).setValues([['BannerImage', imageUrl]]);
+    return { status: 'success', imageUrl: imageUrl };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 8. บันทึกสถานะการซ่อน/แสดงแบนเนอร์
+// ==========================================
+function saveBannerVisibility(isVisible) {
+  try {
+    const sheetSettings = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings');
+    const data = sheetSettings.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][2] === 'BannerVisible') {
+        sheetSettings.getRange(i + 1, 4).setValue(isVisible);
+        return { status: 'success', isVisible: isVisible };
+      }
+    }
+    sheetSettings.getRange(sheetSettings.getLastRow() + 1, 3, 1, 2).setValues([['BannerVisible', isVisible]]);
+    return { status: 'success', isVisible: isVisible };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 9. บันทึกวันที่ที่ต้องการล็อค
+// ==========================================
+function saveLockedNextDate(dateStr) {
+  try {
+    const sheetSettings = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings');
+    const data = sheetSettings.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][2] === 'LockedNextDate') {
+        sheetSettings.getRange(i + 1, 4).setValue(dateStr); 
+        return { status: 'success', lockedNextDate: dateStr };
+      }
+    }
+    sheetSettings.getRange(sheetSettings.getLastRow() + 1, 3, 1, 2).setValues([['LockedNextDate', dateStr]]);
+    return { status: 'success', lockedNextDate: dateStr };
+  } catch (error) {
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// 10. ตรวจสอบรหัสผ่าน Admin
+// ==========================================
+function verifyAdminPassword(inputPassword) {
+  try {
+    const sheetSettings = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings');
+    const data = sheetSettings.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][2] === 'AdminPassword') {
+        const actualPassword = data[i][3].toString().trim();
+        return inputPassword.toString().trim() === actualPassword;
+      }
+    }
+    return false;
+  } catch (error) {
+    console.error(error);
+    return false;
+  }
+}
+
+// ==========================================
+// 12. ระบบ Auto-Archive (ย้ายงานที่เสร็จแล้วเกิน 30 วัน)
+// ==========================================
+function archiveOldTasks() {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheetTasks = ss.getSheetByName('Tasks');
+    let sheetArchive = ss.getSheetByName('Archive');
+
+    // ถ้ายังไม่มี Sheet Archive ให้สร้างขึ้นมาใหม่
+    if (!sheetArchive) {
+        sheetArchive = ss.insertSheet('Archive');
+        sheetArchive.appendRow(["ID", "Title", "Client", "Type", "Channel", "Priority", "Details", "Deadline", "Status", "Date"]);
+        sheetArchive.getRange("A1:J1").setFontWeight("bold").setBackground("#D9D9D9").setFontColor("#666666");
+        sheetArchive.setFrozenRows(1);
+    }
+
+    const data = sheetTasks.getDataRange().getValues();
+    const rowsToDelete = [];
+    
+    const today = new Date();
+    const ARCHIVE_AFTER_DAYS = 30; // ⏳ กำหนดจำนวนวันตรงนี้ (รอ 30 วัน)
+    
+    for (let i = 1; i < data.length; i++) {
+      const status = data[i][8]; // คอลัมน์ I (Status)
+      const dateStr = data[i][7]; // คอลัมน์ H (Deadline)
+      
+      if (status === 'done' && dateStr) {
+         const deadlineDate = new Date(dateStr);
+         const diffTime = today.getTime() - deadlineDate.getTime();
+         const diffDays = Math.floor(diffTime / (1000 * 3600 * 24)); 
+         
+         if (diffDays >= ARCHIVE_AFTER_DAYS) {
+             sheetArchive.appendRow(data[i]);
+             rowsToDelete.push(i + 1); 
+         }
+      }
+    }
+
+    for (let j = rowsToDelete.length - 1; j >= 0; j--) {
+        sheetTasks.deleteRow(rowsToDelete[j]);
+    }
+    
+    return { status: 'success' };
+  } catch (error) {
+    console.error(error);
+    return { status: 'error', message: error.toString() };
+  }
+}
+
+// ==========================================
+// Helper: ตรวจสอบและเพิ่ม Dropdown ใหม่
+// ==========================================
+function checkAndAddNewDropdown(sheetSettings, newValue, columnNum) {
+  if (!newValue) return;
+  const colData = sheetSettings.getRange(2, columnNum, sheetSettings.getLastRow() || 1).getValues().flat();
+  const existingValues = colData.map(v => v.toString().trim().toLowerCase());
+  
+  if (!existingValues.includes(newValue.toString().trim().toLowerCase())) {
+    const lastRowInCol = colData.filter(String).length + 2;
+    sheetSettings.getRange(lastRowInCol, columnNum).setValue(newValue);
+  }
+}
+
